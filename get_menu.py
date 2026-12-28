@@ -49,14 +49,14 @@ def response_kind(response):
     return f"http_{response.status_code}" if response.status_code != 200 else "invalid_menu_html"
 
 
-def fetch_html(target_url, max_retries=2):
+def fetch_html(target_url, max_retries=2, *, target=None):
     global DIRECT_REQUEST_COUNT, PROXY_REQUEST_COUNT, PROXY_STOP_REASON
     direct_reason = "connection_error"
     for attempt in range(1 if SCRAPER_KEY else max_retries):
         try:
             DIRECT_REQUEST_COUNT += 1
             res = session.get(target_url, timeout=8)
-            if valid_response(res):
+            if valid_response(res, target):
                 return res
             direct_reason = response_kind(res)
         except requests.RequestException as exc:
@@ -70,7 +70,7 @@ def fetch_html(target_url, max_retries=2):
             PROXY_REQUEST_COUNT += 1
             proxy = f"https://api.scraperapi.com?api_key={SCRAPER_KEY}&url={quote(target_url)}&country_code=kr"
             res = session.get(proxy, timeout=25)
-            if valid_response(res):
+            if valid_response(res, target):
                 return res
             proxy_reason = response_kind(res)
             if proxy_reason in {"http_401", "http_403", "http_429", "origin_host_error"}:
@@ -95,8 +95,30 @@ def extract_days(soup):
             return found
     return []
 
-def valid_response(response):
-    """HTTP 200 안내 페이지 및 요일 헤더만 있는 빈 표를 거부한다."""
+def empty_week_table(soup, target):
+    """Accept only the official weekly table with real dates and no menu content."""
+    tables = soup.select("table.tstyle_me")
+    if not tables or not tables[0].caption or tables[0].caption.get_text(strip=True) != "주간메뉴":
+        return False
+    days = extract_days(soup)
+    if not valid_week(days, target):
+        return False
+    labels = {re.sub(r"\s", "", day) for day in days}
+    headers = [re.sub(r"\s", "", cell.get_text()) for cell in tables[0].select("thead th, thead td")]
+    if not labels.issubset(headers):
+        return False
+    allowed = labels | {"분류", "코너", "조식", "중식", "석식"}
+    for cell in soup.select("table td, table th"):
+        value = re.sub(r"\s", "", cell.get_text())
+        if value and value not in allowed:
+            return False
+        if cell.select_one("img, iframe, object"):
+            return False
+    return True
+
+
+def valid_response(response, target=None):
+    """Accept a priced menu or a verified, intentionally empty weekly table."""
     if response.status_code != 200:
         return False
     response.encoding = "utf-8"
@@ -113,7 +135,7 @@ def valid_response(response):
             text = cell.get_text(" ", strip=True)
             if price_pattern.search(text) and not re.match(r"^[월화수목금토]\s*\(", text):
                 return True
-    return False
+    return empty_week_table(soup, target) if target is not None else False
 
 raw_time_regex = re.compile(r"\(?\b(\d{1,2}:?\d{2})\s*~\s*(\d{1,2}:?\d{2})분?\)?")
 price_pattern = re.compile(r"([￦₩]\s*[\d,]+|[\d,]+\s*원)")
@@ -205,7 +227,7 @@ def parse_cell(td_el, meal_hint=None):
         "item_parts": item_parts
     }]
 
-def crawl_menus(target_shops, sel_date=None, prefetched=None):
+def crawl_menus(target_shops, sel_date=None, prefetched=None, *, target=None, unregistered=None):
     all_shops_data = {}
     all_days = []
     total_items_count = 0
@@ -222,7 +244,7 @@ def crawl_menus(target_shops, sel_date=None, prefetched=None):
             if isinstance(res, Exception):
                 raise res
             if res is None:
-                res = fetch_html(url)
+                res = fetch_html(url, target=target)
             res.encoding = "utf-8"
             soup = BeautifulSoup(res.text, "html.parser")
 
@@ -234,6 +256,12 @@ def crawl_menus(target_shops, sel_date=None, prefetched=None):
 
             if not all_days:
                 all_days = days
+
+            if target is not None and unregistered is not None and empty_week_table(soup, target):
+                unregistered.add(shop_name)
+                all_shops_data[shop_name] = {day: {} for day in days}
+                print(f"[미등록] {shop_name} 주간 식단표에 날짜만 있습니다.")
+                continue
 
             weekly = {day: {"조식": {"time": "", "items": []},
                             "중식": {"time": "", "items": []},
@@ -326,7 +354,7 @@ def missing_weekdays(weekly, target):
     return [day for day in days if not any(meal.get("items") for meal in by_date.get(day, {}).values())]
 
 
-def registered_week(saved, target):
+def registered_week(saved, target, *, allow_unregistered=False, check_date=None):
     if saved.get("crawl_status") != "success":
         return False
     monday = target.date() - timedelta(days=target.weekday())
@@ -339,12 +367,18 @@ def registered_week(saved, target):
     data = saved.get("data", {})
     for shop in set(DEFAULT_SHOPS) | set(saved.get("shops", [])):
         weekly = data.get(shop, {})
-        if not valid_week(list(weekly), target) or missing_weekdays(weekly, target):
+        if not valid_week(list(weekly), target):
+            return False
+        if saved.get("shop_status", {}).get(shop, {}).get("status") == "unregistered":
+            if allow_unregistered or checked == (check_date or target.date()).isoformat():
+                continue
+            return False
+        if missing_weekdays(weekly, target):
             return False
     return True
 
 
-def build_result(old, shops, data, target, now, notice="", next_week=False):
+def build_result(old, shops, data, target, now, notice="", next_week=False, unregistered=()):
     stamp = now.strftime('%Y-%m-%d %H:%M:%S')
     merged, statuses, days = {}, {}, []
     successes = 0
@@ -354,7 +388,11 @@ def build_result(old, shops, data, target, now, notice="", next_week=False):
         valid = valid_week(list(weekly), target) and any(
             info.get('items') for daily in weekly.values() for info in daily.values())
         previous = old.get('shop_status', {}).get(shop, {})
-        if valid:
+        if shop in unregistered and valid_week(list(weekly), target) and not any(weekly.values()):
+            merged[shop] = weekly
+            statuses[shop] = dict(status='unregistered', last_checked=stamp,
+                                  last_success=previous.get('last_success'), message='식단 미등록')
+        elif valid:
             successes += 1
             merged[shop] = weekly
             statuses[shop] = dict(status='success', last_checked=stamp, last_success=stamp)
@@ -366,7 +404,10 @@ def build_result(old, shops, data, target, now, notice="", next_week=False):
             statuses[shop] = dict(status='failed', last_checked=stamp,
                                   last_success=previous.get('last_success', old.get('last_checked')),
                                   message='수집 실패 또는 대상 주간과 날짜가 다릅니다. 이전 식단을 표시합니다.')
-    status = 'success' if successes == len(shop_names) and successes else 'partial' if successes else 'failed'
+    has_failure = any(info["status"] == "failed" for info in statuses.values())
+    status = "success" if not has_failure else "partial"
+    if not successes:
+        status = "failed"
     # Keep older day keys selectable without hiding the successful current week.
     for weekly in merged.values():
         for day in weekly:
@@ -415,7 +456,7 @@ def main(slot=None):
 
     next_week = now_kst.weekday() == 6
     target = now_kst + timedelta(days=1) if next_week else now_kst
-    if registered_week(old_data, now_kst) or (next_week and registered_week(old_data, target)):
+    if registered_week(old_data, now_kst) or (next_week and registered_week(old_data, target, check_date=now_kst.date())):
         print("[수집 생략] 이번 주 식단이 이미 등록되었습니다 (직접 0회 / 프록시 0회)")
         return 0
 
@@ -427,6 +468,12 @@ def main(slot=None):
         print("[수집 생략] 이미 처리한 회차")
         return 0
 
+    # Recheck an unpublished shop once on subsequent days, without revisiting complete shops.
+    if not retry and registered_week(old_data, target, allow_unregistered=True):
+        pending_shops = [shop for shop, info in old_data["shop_status"].items()
+                         if info["status"] == "unregistered"]
+        retry = bool(pending_shops)
+
     shops = dict(DEFAULT_SHOPS)
     prefetched = {}
     if retry:
@@ -434,7 +481,7 @@ def main(slot=None):
     elif not next_week:
         url = f"{BASE_URL}?shop_sqno=35"
         try:
-            response = fetch_html(url)
+            response = fetch_html(url, target=target)
             prefetched[url] = response
             soup = BeautifulSoup(response.text, "html.parser")
             discovered = {}
@@ -453,12 +500,15 @@ def main(slot=None):
 
     requested = {shop: shop_id for shop, shop_id in shops.items()
                  if not retry or shop in pending_shops}
+    unregistered = set()
     _, data, _, _ = crawl_menus(requested, sel_date=f"{target:%Y-%m-%d}" if next_week else None,
-                                prefetched=prefetched)
+                                prefetched=prefetched, target=target, unregistered=unregistered)
     carried = old_data.get("data", {})
     failed = {}
     missing_dates = {}
     for shop, weekly in data.items():
+        if shop in unregistered:
+            continue
         if valid_week(list(weekly), target):
             missing = missing_meals(weekly, carried.get(shop, {}), target)
             if missing:
@@ -467,7 +517,10 @@ def main(slot=None):
             if dates:
                 missing_dates[shop] = dates
     reused = {shop: carried[shop] for shop in shops if shop not in requested and shop in carried}
-    result = build_result(old_data, shops, {**reused, **data}, target, now_kst, next_week=next_week)
+    unregistered.update(shop for shop in reused
+                        if old_data["shop_status"][shop]["status"] == "unregistered")
+    result = build_result(old_data, shops, {**reused, **data}, target, now_kst,
+                          next_week=next_week, unregistered=unregistered)
     for shop in reused:
         result["shop_status"][shop] = old_data["shop_status"][shop]
     for shop, missing in failed.items():
@@ -499,13 +552,13 @@ def main(slot=None):
                     result["days"].append(day)
         status.update(status="partial", missing_dates=dates,
                       last_success=old_data.get("shop_status", {}).get(shop, {}).get("last_success"))
-    pending = [shop for shop, info in result["shop_status"].items() if info["status"] != "success"]
+    pending = [shop for shop, info in result["shop_status"].items() if info["status"] in {"failed", "partial"}]
     if pending and result["crawl_status"] == "success":
         result["crawl_status"] = "partial"
     if result["crawl_status"] == "partial":
         result["updated_at"] = (now_kst.strftime("%Y-%m-%d %H:%M:%S")
                                 if result["data"] != carried else old_data.get("updated_at"))
-    if not retry:
+    if not retry or not same_day:
         attempts = 0
     else:
         attempts = state.get("proxy_requests", 0)

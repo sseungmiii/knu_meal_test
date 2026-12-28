@@ -25,4 +25,7 @@ const fullWeek = {...data, days: weekdays, last_checked: '2026-10-19 06:00:00',
 assert.equal(messages(fullWeek), '');
 assert.equal(context.menuStatusMessages(fullWeek, new Date('2026-10-25T03:00:00Z')).join(' '), '');
 assert.match(context.menuStatusMessages(fullWeek, new Date('2026-10-26T03:00:00Z')).join(' '), /오늘 날짜가/);
-console.log('11 status/date checks passed');
+const unregistered = {...fullWeek, shops: ['A', 'B'], shop_status: {B: {status: 'unregistered'}},
+  data: {...fullWeek.data, B: Object.fromEntries(weekdays.map(day => [day, {}]))}};
+assert.equal(messages(unregistered), '이번 주 식단 미등록: B');
+console.log('12 status/date checks passed');

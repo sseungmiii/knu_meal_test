@@ -26,6 +26,7 @@ function hasRegisteredWeek(data, now) {
   const normalize = day => day.replace(/\s/g, '');
   return weekdays.every(day => data.days?.some(label => normalize(label) === day)) &&
     data.shops.every(shop => {
+      if (data.shop_status?.[shop]?.status === "unregistered") return true;
       const weekly = Object.fromEntries(Object.entries(data.data?.[shop] || {}).map(([day, meals]) => [normalize(day), meals]));
       return weekdays.every(day => Object.values(weekly[day] || {}).some(meal => meal.items?.length));
     });
@@ -65,6 +66,9 @@ function menuStatusMessages(data, now = new Date()) {
   if (data.crawl_status === 'partial') messages.push('일부 식당의 식단을 확인하지 못했습니다. 이전 식단이 포함될 수 있습니다.');
   const failed = Object.entries(data.shop_status || {}).filter(([, info]) => ['failed', 'partial'].includes(info.status)).map(([shop]) => shop);
   if (failed.length) messages.push(`확인 필요 식당: ${failed.join(', ')}`);
+  const unregistered = Object.entries(data.shop_status || {}).filter(([, info]) =>
+    info.status === 'unregistered').map(([shop]) => shop);
+  if (unregistered.length) messages.push(`이번 주 식단 미등록: ${unregistered.join(', ')}`);
   const registeredWeek = hasRegisteredWeek(data, now);
   const checked = parseStamp(data.last_checked);
   if (!registeredWeek && (!Number.isFinite(checked) || checked > now.getTime() || now.getTime() - checked > 30 * 3600000)) {
@@ -81,6 +85,7 @@ function menuStatusMessages(data, now = new Date()) {
     messages.push('오늘 날짜가 식단에 없습니다. 휴무 또는 식단 등록 여부를 확인해주세요.');
   } else if (!nextWeekSunday && !registeredWeekend) {
     const missing = (data.shops || []).filter(shop => {
+      if (unregistered.includes(shop) || failed.includes(shop)) return false;
       const weekly = data.data?.[shop] || {};
       const key = Object.keys(weekly).find(day => normalize(day) === today);
       return !Object.values(weekly[key] || {}).some(meal => meal.items?.length);

@@ -216,6 +216,49 @@ class DataIntegrityTests(unittest.TestCase):
                 self.assertEqual(saved['shop_status']['A']['last_checked'], '2026-10-23 06:00:00')
                 self.assertEqual(saved['collection']['pending'], [])
 
+    def test_empty_official_week_is_not_a_proxy_failure_and_rechecks_only_next_day(self):
+        header = ''.join(f'<th>{day}</th>' for day in self.full_week)
+        table = f'<table class="tstyle_me tac"><caption>주간메뉴</caption><thead><tr><th>분류</th>{header}</tr></thead></table>'
+        filled = table + '<table><caption>중식</caption><tr>' + '<td>비빔밥 5,000원</td>' * 5 + '</tr></table>'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'menu.json'
+            with patch.object(crawler, 'JSON_PATH', str(path)), patch.object(
+                crawler, 'DEFAULT_SHOPS', {'A': '35', 'B': '86'}
+            ), patch.object(crawler, 'datetime') as clock, patch.object(
+                crawler, 'SCRAPER_KEY', 'fake'
+            ), patch.object(crawler.time, 'sleep'), patch.object(
+                crawler.session, 'get', side_effect=[response(filled), response(table), response(filled)]
+            ) as get:
+                clock.now.return_value = self.now
+                self.assertEqual(crawler.main(0), 0)
+                saved = json.loads(path.read_text(encoding='utf8'))
+                self.assertEqual(saved['crawl_status'], 'success')
+                self.assertEqual(saved['collection']['pending'], [])
+                self.assertEqual(saved['shop_status']['B']['status'], 'unregistered')
+                self.assertFalse(any(saved['data']['B'].values()))
+                self.assertEqual(crawler.main(1), 0)
+                self.assertEqual(get.call_count, 2)
+                clock.now.return_value = self.now.replace(day=24)
+                self.assertEqual(crawler.main(0), 0)
+                self.assertEqual(get.call_count, 3)
+                self.assertTrue(get.call_args.args[0].endswith('shop_sqno=86'))
+                self.assertEqual(crawler.PROXY_REQUEST_COUNT, 0)
+                self.assertEqual(json.loads(path.read_text(encoding='utf8'))['shop_status']['B']['status'], 'success')
+
+    def test_unregistered_does_not_mask_network_failure(self):
+        blank = {day: {} for day in self.full_week}
+        data = {'A': self.full_week, 'B': blank, 'C': {}}
+        result = crawler.build_result({}, list(data), data, self.now, self.now, unregistered={'B'})
+        self.assertEqual(result['crawl_status'], 'partial')
+        self.assertEqual(result['shop_status']['C']['status'], 'failed')
+        self.assertEqual(result['shop_status']['B']['status'], 'unregistered')
+
+    def test_wrong_week_or_nonempty_unpriced_table_is_not_unregistered(self):
+        table = '<table class="tstyle_me"><caption>주간메뉴</caption><thead><tr><th>금(10/23)</th></tr></thead></table>'
+        self.assertFalse(crawler.valid_response(response(table, 403), self.now))
+        self.assertFalse(crawler.valid_response(response(table), self.now.replace(day=30)))
+        self.assertFalse(crawler.valid_response(response(table + '<table><tr><td>돈가스</td></tr></table>'), self.now))
+
     def test_missing_same_date_meal_is_not_dropped(self):
         old = {'금(10/23)': {**self.weekly['금(10/23)'], '석식': {'items': ['저녁']}}}
         self.assertEqual(crawler.missing_meals(self.weekly, old, self.now), {'석식'})
