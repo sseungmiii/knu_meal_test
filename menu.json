@@ -1,6 +1,6 @@
 {
   "updated_at": "2026-12-28 13:36:06",
-  "last_checked": "2027-01-01 07:51:44",
+  "last_checked": "2027-01-02 07:53:52",
   "crawl_status": "success",
   "notice": "",
   "is_next_week": false,
@@ -785,13 +785,13 @@
     },
     "공학관학생식당(외부업체)": {
       "status": "unregistered",
-      "last_checked": "2027-01-01 07:51:44",
+      "last_checked": "2027-01-02 07:53:52",
       "last_success": "2026-12-14 16:11:50",
       "message": "식단 미등록"
     }
   },
   "collection": {
-    "date": "2027-01-01",
+    "date": "2027-01-02",
     "slot": 0,
     "pending": [],
     "shop_ids": {
